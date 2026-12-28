@@ -1,0 +1,8 @@
+# dsh-live: a session-scoped Live voice mode. It reuses the official Voice Input
+# speech Remote for transcription and the official Read Aloud TTS service for
+# streaming synthesis; the plugin itself owns only the live orchestration,
+# streaming tap, and browser UI.
+- insert:
+    - id: dsh-live
+      name: dsh-live
+
