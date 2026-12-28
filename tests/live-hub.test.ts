@@ -32,23 +32,26 @@ function fakeResponse(): { res: any; events: RecordedEvent[] } {
 }
 
 function fakeTts(sampleRate = 24000): TextToSpeechLike {
-  return {
+  let voice = 'stella'
+  const service: TextToSpeechLike = {
     snapshot: () => ({
       selected: 'fake-tts',
       providers: [{
         id: 'fake-tts',
-        voice: 'stella',
-        voices: ['stella'],
+        voice,
+        voices: ['stella', 'tide'],
         audio: { sampleRate },
         availability: { phase: 'ready' },
       }],
     }),
     resolve: (input) => input,
+    configure: async (selection) => { voice = selection.voice },
     async *synthesize() {
       yield new Uint8Array(4800).fill(1)
       yield new Uint8Array(4800).fill(2)
     },
   }
+  return service
 }
 
 async function until(check: () => boolean, timeoutMs = 1000): Promise<void> {
@@ -65,7 +68,22 @@ test('readTtsInfo reports provider facts and never invents availability', () => 
   assert.equal(info.available, true)
   assert.equal(info.provider, 'fake-tts')
   assert.equal(info.sampleRate, 24000)
-  assert.deepEqual(info.voices, ['stella'])
+  assert.deepEqual(info.voices, ['stella', 'tide'])
+})
+
+test('setVoice switches the saved TTS voice and broadcasts it', async () => {
+  const hub = new LiveHub()
+  hub.setTts(fakeTts())
+  const { res, events } = fakeResponse()
+  hub.subscribe('s1', res)
+  const info = await hub.setVoice('s1', 'tide').catch((error: unknown) => error)
+  assert.ok(info instanceof Error)
+  hub.start('s1')
+  const updated = await hub.setVoice('s1', 'tide')
+  assert.equal(updated.voice, 'tide')
+  assert.equal(hub.ttsInfo().voice, 'tide')
+  assert.ok(events.some(event => event.event === 'tts-info' && event.data.tts.voice === 'tide'))
+  await assert.rejects(() => hub.setVoice('s1', 'unknown'), /unknown voice/)
 })
 
 test('speak emits caption, streamed PCM frames and idle in order', async () => {

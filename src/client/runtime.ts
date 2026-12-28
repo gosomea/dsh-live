@@ -15,6 +15,49 @@ const MAX_CAPTION_CHARS = 900
 const TURN_WATCHDOG_MS = 90000
 const ERROR_DISMISS_MS = 8000
 
+interface SpeechResultLike {
+  readonly ok?: boolean
+  readonly value?: { readonly text?: string }
+  readonly text?: string
+  readonly error?: { readonly message?: string; readonly details?: { readonly code?: string } }
+}
+
+interface SpeechCatalogLike {
+  readonly selection?: { readonly providerId?: string; readonly language?: string }
+  readonly providers?: ReadonlyArray<{
+    readonly id?: string
+    readonly name?: string
+    readonly preparation?: { readonly phase?: string }
+  }>
+}
+
+interface SpeechRemoteLike {
+  transcribe?: (
+    request: { audioBase64: string; providerId?: string; language?: string },
+    signal?: AbortSignal,
+  ) => Promise<SpeechResultLike | undefined>
+  catalog?: () => Promise<unknown>
+}
+
+function shortAsrName(providerId?: string, name?: string): string {
+  const haystack = `${providerId ?? ''} ${name ?? ''}`
+  if (/qwen3/i.test(haystack)) {
+    if (/1\.7B/i.test(haystack)) return 'Qwen3-ASR 1.7B'
+    if (/0\.6B/i.test(haystack)) return 'Qwen3-ASR 0.6B'
+    return 'Qwen3-ASR'
+  }
+  if (/sensevoice/i.test(haystack)) return 'SenseVoice 本地'
+  if (/deepseek/i.test(haystack)) return 'DeepSeek ASR'
+  return name?.trim() || providerId || ''
+}
+
+export function voiceLabel(voice: string): string {
+  if (voice === 'stella') return '女声 · Stella'
+  if (voice === 'tide') return '男声 · Tide'
+  if (voice === '') return '默认音色'
+  return voice.charAt(0).toUpperCase() + voice.slice(1)
+}
+
 export type LivePhase = 'idle' | 'starting' | 'listening' | 'recognizing' | 'thinking' | 'speaking' | 'error'
 
 export interface LiveUiState {
@@ -29,6 +72,9 @@ export interface LiveUiState {
   readonly notice: string
   readonly error: string
   readonly ttsAvailable: boolean
+  readonly asrProvider: string
+  readonly ttsVoice: string
+  readonly ttsVoices: readonly string[]
 }
 
 export interface InputActionsLike {
@@ -48,6 +94,9 @@ const INITIAL_STATE: LiveUiState = {
   notice: '',
   error: '',
   ttsAvailable: true,
+  asrProvider: '',
+  ttsVoice: '',
+  ttsVoices: [],
 }
 
 function messageOf(error: unknown): string {
@@ -92,7 +141,8 @@ export class LiveRuntime {
   private synthBusy = false
   private currentSynth: SpeechSynthesisUtterance | null = null
   private synthVoice: SpeechSynthesisVoice | null = null
-  private speechService: { transcribe?: (request: { audioBase64: string }, signal?: AbortSignal) => Promise<unknown> } | undefined
+  private speechService: SpeechRemoteLike | undefined
+  private speechCatalog: SpeechCatalogLike | null = null
 
   constructor(ctx: unknown) {
     this.ctx = ctx
@@ -114,7 +164,7 @@ export class LiveRuntime {
 
   /** Injected `remote.speech` service; set when the official Voice Input client is mounted. */
   setSpeechRemote(service: unknown): void {
-    this.speechService = service as { transcribe?: (request: { audioBase64: string }, signal?: AbortSignal) => Promise<unknown> } | undefined
+    this.speechService = service as SpeechRemoteLike | undefined
   }
 
   attach(sessionId: string, inputActions?: InputActionsLike): void {
@@ -164,14 +214,19 @@ export class LiveRuntime {
       assistantText: '',
       notice: '',
       error: '',
+      asrProvider: '',
     })
     try {
       await this.player.ensure(24000)
       const started = await this.post('start', { sessionId })
       if (ticket !== this.ticket) return
-      const startedTts = started.tts as { available?: boolean } | undefined
-      this.patch({ ttsAvailable: startedTts?.available === true })
+      this.applyTtsInfo(started.tts)
+      const asr = started.asr as { available?: boolean; state?: string } | undefined
+      if (asr?.available === true && (asr.state === 'loading' || asr.state === 'cold')) {
+        this.patch({ notice: 'Qwen3-ASR 正在加载模型，第一次识别可能要等十几秒…' })
+      }
       this.openEvents(sessionId)
+      void this.refreshSpeechInfo()
       const mic = new MicCapture({
         onLevel: (level) => {
           if (this.mic !== mic || !this.state.active || this.state.phase === 'starting') return
@@ -254,6 +309,21 @@ export class LiveRuntime {
     if (muted) this.stopSynth()
   }
 
+  /** Cycle through the TTS provider's voices (stella ↔ tide for DeepSeek TTS). */
+  async cycleVoice(): Promise<void> {
+    const sessionId = this.state.sessionId
+    const voices = this.state.ttsVoices
+    if (sessionId === null || !this.state.active || !this.state.ttsAvailable || voices.length < 2) return
+    const index = voices.indexOf(this.state.ttsVoice)
+    const next = voices[(index + 1) % voices.length] as string
+    try {
+      const response = await this.post('voice', { sessionId, voice: next })
+      this.applyTtsInfo(response.tts)
+    } catch (error) {
+      this.patch({ notice: `切换音色失败：${messageOf(error)}` })
+    }
+  }
+
   dismissError(): void {
     if (this.errorTimer !== null) {
       clearTimeout(this.errorTimer)
@@ -312,15 +382,57 @@ export class LiveRuntime {
     }
   }
 
-  private speechRemote(): { transcribe?: (request: { audioBase64: string }, signal?: AbortSignal) => Promise<unknown> } | undefined {
+  private speechRemote(): SpeechRemoteLike | undefined {
     if (this.speechService !== undefined) return this.speechService
     const remote = this.service('remote') as { speech?: unknown } | undefined
     try {
       const speech = (remote as { speech?: unknown } | undefined)?.speech
-      return speech as { transcribe?: (request: { audioBase64: string }, signal?: AbortSignal) => Promise<unknown> } | undefined
+      return speech as SpeechRemoteLike | undefined
     } catch {
       return undefined
     }
+  }
+
+  private applyTtsInfo(value: unknown): void {
+    if (value === null || typeof value !== 'object') return
+    const info = value as { available?: boolean; voice?: unknown; voices?: unknown }
+    const voices = Array.isArray(info.voices)
+      ? info.voices.filter((item): item is string => typeof item === 'string')
+      : this.state.ttsVoices
+    const voice = typeof info.voice === 'string' ? info.voice : this.state.ttsVoice
+    this.patch({
+      ttsAvailable: info.available === true,
+      ttsVoice: voice,
+      ttsVoices: voices,
+    })
+  }
+
+  private async refreshSpeechInfo(): Promise<void> {
+    const speech = this.speechRemote()
+    if (speech === undefined || typeof speech.catalog !== 'function') return
+    try {
+      const catalog = this.unwrapCatalog(await speech.catalog())
+      if (catalog !== undefined) {
+        this.speechCatalog = catalog
+        const id = catalog.selection?.providerId ?? ''
+        const provider = catalog.providers?.find(item => item.id === id)
+        this.patch({ asrProvider: shortAsrName(id, provider?.name) })
+      }
+    } catch {
+      // The chip is an enhancement; transcription still reports its own failures.
+    }
+  }
+
+  /** Host Remote methods may resolve to a value or to a RemoteResult wrapper; accept both. */
+  private unwrapCatalog(raw: unknown): SpeechCatalogLike | undefined {
+    if (raw === null || typeof raw !== 'object') return undefined
+    const result = raw as { ok?: boolean; value?: unknown; providers?: unknown; selection?: unknown }
+    if (result.ok === true && result.value !== null && typeof result.value === 'object') {
+      return result.value as SpeechCatalogLike
+    }
+    if (result.ok === false) return undefined
+    if (Array.isArray(result.providers) || result.selection !== undefined) return raw as SpeechCatalogLike
+    return undefined
   }
 
   private async post(action: string, body: unknown): Promise<Record<string, unknown>> {
@@ -398,13 +510,47 @@ export class LiveRuntime {
     let text = ''
     try {
       const audioBase64 = bytesToBase64(encodeWavPcm16(samples, 16000))
-      const result = await speech.transcribe({ audioBase64 }, AbortSignal.timeout(30000)) as
-        | { ok?: boolean; value?: { text?: string }; text?: string; error?: { message?: string; details?: { code?: string } } }
-        | undefined
-      if (ticket !== this.ticket || this.state.sessionId !== sessionId) return
-      if (result !== undefined && result.ok === false) {
-        throw new Error(result.error?.message ?? result.error?.details?.code ?? '识别失败')
+      if (typeof speech.catalog === 'function') {
+        try {
+          const fresh = this.unwrapCatalog(await speech.catalog())
+          if (fresh !== undefined) {
+            this.speechCatalog = fresh
+            const id = fresh.selection?.providerId ?? ''
+            const provider = fresh.providers?.find(item => item.id === id)
+            this.patch({ asrProvider: shortAsrName(id, provider?.name) })
+          }
+        } catch {
+          // Keep the last known catalog; transcription reports the real failure below.
+        }
       }
+      const catalog = this.speechCatalog
+      const selectedId = catalog?.selection?.providerId ?? ''
+      const transcribe = async (providerId?: string): Promise<SpeechResultLike | undefined> =>
+        await speech.transcribe!(
+          { audioBase64, ...(providerId === undefined ? {} : { providerId }) },
+          AbortSignal.timeout(providerId === undefined ? 90000 : 30000),
+        )
+      let result: SpeechResultLike | undefined
+      let failure: unknown
+      try {
+        result = await transcribe()
+        if (result !== undefined && result.ok === false) {
+          failure = new Error(result.error?.message ?? result.error?.details?.code ?? '识别失败')
+        }
+      } catch (error) {
+        failure = error
+      }
+      if (failure !== undefined) {
+        const fallbackAvailable = selectedId !== 'sensevoice-local'
+          && catalog?.providers?.some(item => item.id === 'sensevoice-local') === true
+        if (!fallbackAvailable) throw failure
+        result = await transcribe('sensevoice-local')
+        if (result !== undefined && result.ok === false) {
+          throw new Error(result.error?.message ?? result.error?.details?.code ?? '识别失败')
+        }
+        this.patch({ asrProvider: 'SenseVoice 本地' })
+      }
+      if (ticket !== this.ticket || this.state.sessionId !== sessionId) return
       text = String(result?.value?.text ?? result?.text ?? '').trim()
     } catch (error) {
       if (ticket !== this.ticket) return
@@ -500,14 +646,12 @@ export class LiveRuntime {
     }
 
     on('hello', (data) => {
-      const tts = data.tts as { available?: boolean } | undefined
-      this.patch({ ttsAvailable: tts?.available === true })
+      this.applyTtsInfo(data.tts)
       if (!this.state.active) return
       if (data.activeSessionId !== sessionId) {
         void this.post('start', { sessionId }).then((started) => {
           if (this.eventSource !== source) return
-          const info = started.tts as { available?: boolean } | undefined
-          this.patch({ ttsAvailable: info?.available === true })
+          this.applyTtsInfo(started.tts)
         }).catch(() => undefined)
       }
       if (this.state.notice === '语音通道重连中…') this.patch({ notice: '' })
@@ -573,8 +717,7 @@ export class LiveRuntime {
       }
     })
     on('tts-info', (data) => {
-      const tts = data.tts as { available?: boolean } | undefined
-      this.patch({ ttsAvailable: tts?.available === true })
+      this.applyTtsInfo(data.tts)
     })
     source.onerror = () => {
       if (this.eventSource === source && this.state.active) this.patch({ notice: '语音通道重连中…' })

@@ -9,6 +9,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { LiveHub, type TextToSpeechLike } from './host/live-hub.ts'
 import { SpeechStream } from './host/speech-stream.ts'
+import { resolveQwen3Asr, type Qwen3AsrBinding, type Qwen3AsrConfig } from './host/qwen3-asr.ts'
 
 export const name = 'dsh-live'
 
@@ -113,10 +114,17 @@ export function apply(ctx: {
   inject?: (names: readonly string[], callback: (scope: Record<string, unknown>) => void) => unknown
   on?: (event: string, listener: (...args: never[]) => unknown) => unknown
   logger?: { info?(message: string): void; warn?(message: string): void }
-}, config: { keepaliveMs?: number } = {}): void {
+}, config: { keepaliveMs?: number; qwen3Asr?: Qwen3AsrConfig } = {}): void {
   const hub = new LiveHub()
   const keepaliveMs = config.keepaliveMs ?? 15000
   let keepalive: ReturnType<typeof setInterval> | undefined
+  let qwen3Binding: Qwen3AsrBinding | null = null
+  let qwen3Reason: string | null = null
+  let qwen3Registered = false
+  const qwen3Status = (): Record<string, unknown> => {
+    if (qwen3Binding !== null) return { ...qwen3Binding.client.status(), registered: qwen3Registered }
+    return { available: false, registered: false, reason: qwen3Reason ?? 'not-initialized' }
+  }
 
   if (typeof ctx.inject === 'function') {
     ctx.inject(['textToSpeech'], (scope) => {
@@ -124,6 +132,41 @@ export function apply(ctx: {
       hub.setTts(service ?? null)
       const effect = (scope as { effect?: (cb: () => (() => void) | void, label?: string) => void }).effect
       effect?.(() => () => hub.setTts(null), 'dsh-live: textToSpeech lifetime')
+    })
+  }
+
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['speechToText'], (scope) => {
+      const registry = scope.speechToText as
+        | { register(provider: Qwen3AsrBinding['provider']): () => Promise<void> | void }
+        | undefined
+      if (registry === undefined || typeof registry.register !== 'function') return
+      const resolved = resolveQwen3Asr({ config: config.qwen3Asr, env: process.env, logger: ctx.logger })
+      if (!resolved.available) {
+        qwen3Reason = resolved.reason
+        return
+      }
+      try {
+        const unregister = registry.register(resolved.provider)
+        qwen3Binding = resolved
+        qwen3Registered = true
+        qwen3Reason = null
+        ctx.logger?.info?.(`[dsh-live] ${resolved.label} speech provider registered`)
+        if (config.qwen3Asr?.warmOnLoad !== false) resolved.client.warm()
+        const effect = (scope as { effect?: (cb: () => (() => void | Promise<void>) | void, label?: string) => void }).effect
+        effect?.(() => async () => {
+          qwen3Registered = false
+          if (qwen3Binding === resolved) qwen3Binding = null
+          await resolved.client.dispose()
+          await Promise.resolve(unregister())
+        }, 'dsh-live: qwen3-asr provider lifetime')
+      } catch (error) {
+        qwen3Reason = `register-failed: ${error instanceof Error ? error.message : String(error)}`
+        qwen3Binding = null
+        qwen3Registered = false
+        ctx.logger?.warn?.(`[dsh-live] Qwen3-ASR provider registration failed: ${qwen3Reason}`)
+        void resolved.client.dispose()
+      }
     })
   }
 
@@ -162,6 +205,7 @@ export function apply(ctx: {
         activeSessionId: hub.activeSessionId(),
         tts: hub.ttsInfo(),
         stats: hub.stats,
+        qwen3Asr: qwen3Status(),
       })
       return
     }
@@ -198,7 +242,8 @@ export function apply(ctx: {
         if (action === 'start') {
           const sessionId = sessionIdOf(body)
           hub.start(sessionId)
-          respondJson(res, 200, { ok: true, tts: hub.ttsInfo() })
+          qwen3Binding?.client.warm()
+          respondJson(res, 200, { ok: true, tts: hub.ttsInfo(), asr: qwen3Status() })
           return
         }
         if (action === 'stop') {
@@ -210,6 +255,19 @@ export function apply(ctx: {
           hub.interrupt(sessionIdOf(body))
           respondJson(res, 200, { ok: true })
           return
+        }
+        if (action === 'voice') {
+          const sessionId = sessionIdOf(body)
+          const voice = body.voice
+          if (typeof voice !== 'string' || voice.length === 0 || voice.length > 128) {
+            respondJson(res, 400, { ok: false, error: 'voice must be a non-empty string' })
+            return
+          }
+          return hub.setVoice(sessionId, voice).then((tts) => {
+            respondJson(res, 200, { ok: true, tts })
+          }).catch((error: unknown) => {
+            respondJson(res, 400, { ok: false, error: error instanceof Error ? error.message : String(error) })
+          })
         }
         respondJson(res, 404, { ok: false, error: 'unknown-action' })
       }).catch((error: unknown) => {

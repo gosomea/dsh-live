@@ -27,6 +27,7 @@ export interface TextToSpeechLike {
   snapshot(): TtsSnapshot
   resolve(input: { text: string; voice?: string }): unknown
   synthesize(spec: unknown, signal: AbortSignal): AsyncIterable<Uint8Array>
+  configure?(selection: { voice: string }): Promise<void> | void
 }
 
 export interface TtsInfo {
@@ -179,6 +180,20 @@ export class LiveHub {
     }
     this.currentAbort = null
     this.publishSession(sessionId, 'interrupted', { sessionId })
+  }
+
+  /** Switch the saved TTS voice for the active Live session and notify every subscriber. */
+  async setVoice(sessionId: string, voice: string): Promise<TtsInfo> {
+    if (this.active?.sessionId !== sessionId) throw new Error('Live mode is not active for this session')
+    const tts = this.tts
+    if (tts === null) throw new Error('text-to-speech is unavailable')
+    const info = readTtsInfo(tts)
+    if (!info.voices?.includes(voice)) throw new Error(`unknown voice: ${voice}`)
+    if (typeof tts.configure !== 'function') throw new Error('the configured TTS provider cannot switch voices')
+    await tts.configure({ voice })
+    const updated = readTtsInfo(tts)
+    this.broadcastAll('tts-info', { tts: updated })
+    return updated
   }
 
   /** Called at the start of a main model stream for the active session. */
