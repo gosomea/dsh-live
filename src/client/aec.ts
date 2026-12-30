@@ -105,6 +105,8 @@ export interface DelayEstimateOptions {
   minLag?: number
   maxLag?: number
   downsample?: number
+  /** Pick the earliest lag close to the global peak; safer for causal AEC on periodic speech. */
+  preferEarly?: boolean
 }
 
 export interface DelayEstimate {
@@ -174,6 +176,7 @@ export function estimateBulkDelay(
   }
   let bestLag = 0
   let bestPeak = -Infinity
+  const peaks = options.preferEarly ? new Float32Array(maxLagReduced - minLagReduced + 1) : undefined
   for (let lag = minLagReduced; lag <= maxLagReduced; lag++) {
     let correlation = 0
     for (let index = lag; index < reducedLength; index++) {
@@ -184,9 +187,19 @@ export function estimateBulkDelay(
     const peak = micWindow > 1e-12 && refWindow > 1e-12
       ? correlation / Math.sqrt(micWindow * refWindow)
       : 0
+    if (peaks !== undefined) peaks[lag - minLagReduced] = peak
     if (peak > bestPeak) {
       bestPeak = peak
       bestLag = lag
+    }
+  }
+  if (peaks !== undefined && Number.isFinite(bestPeak) && bestPeak > 0.25) {
+    const earlyThreshold = Math.max(0.25, bestPeak * 0.82)
+    for (let offset = 0; offset < peaks.length; offset++) {
+      if ((peaks[offset] as number) >= earlyThreshold) {
+        bestLag = minLagReduced + offset
+        break
+      }
     }
   }
   return {

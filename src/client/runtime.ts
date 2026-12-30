@@ -184,6 +184,7 @@ export class LiveRuntime {
   private speechCatalog: SpeechCatalogLike | null = null
   private systemVoicesBound = false
   private systemVoicesChanged: (() => void) | null = null
+  private sidebarEnabled = false
 
   constructor(ctx: unknown) {
     this.ctx = ctx
@@ -195,6 +196,7 @@ export class LiveRuntime {
         getState: () => this.state,
         getEcho: () => this.mic?.echoSnapshot ?? this.echoGuard.snapshot(),
         getEchoTrace: () => this.echoGuard.recentFrames(500),
+        getReferences: () => this.echoGuard.getReferenceTimeline(),
         getPlayback: () => ({
           idle: this.player.isIdle(),
           audioOpen: this.audioOpen,
@@ -217,6 +219,44 @@ export class LiveRuntime {
   /** Session whose composer currently owns this runtime; used only for local error presentation. */
   get currentSessionId(): string | null {
     return this.currentSession
+  }
+
+  /** True once the DSH right-sidebar tab registration succeeded. */
+  get sidebarAvailable(): boolean {
+    return this.sidebarEnabled
+  }
+
+  setSidebarAvailable(enabled: boolean): void {
+    this.sidebarEnabled = enabled
+  }
+
+  /** Open/focus the Live workspace tab in DSH's native right sidebar. */
+  showSidebarPanel(sessionId: string | null = this.state.sessionId ?? this.currentSession): boolean {
+    if (!this.sidebarEnabled || sessionId === null) return false
+    const sidebar = this.service('sidebarRight') as {
+      mounted?: { getSnapshot?: () => unknown }
+      openTab?: (kind: string, options?: { revealIfOpened?: boolean }) => void
+      openTabIn?: (targetSession: string, kind: string, options?: { revealIfOpened?: boolean }) => void
+    } | undefined
+    if (sidebar === undefined) return false
+    try {
+      const mounted = sidebar.mounted?.getSnapshot?.()
+      if (mounted === sessionId && typeof sidebar.openTab === 'function') {
+        sidebar.openTab('dsh-live', { revealIfOpened: true })
+        return true
+      }
+      if (typeof sidebar.openTabIn === 'function') {
+        sidebar.openTabIn(sessionId, 'dsh-live', { revealIfOpened: true })
+        return true
+      }
+      if (typeof sidebar.openTab === 'function') {
+        sidebar.openTab('dsh-live', { revealIfOpened: true })
+        return true
+      }
+    } catch (error) {
+      console.warn('[dsh-live] could not open the right-sidebar panel', error)
+    }
+    return false
   }
 
   /** Injected `remote.speech` service; set when the official Voice Input client is mounted. */
@@ -276,6 +316,7 @@ export class LiveRuntime {
       error: '',
       asrProvider: '',
     })
+    this.showSidebarPanel(sessionId)
     try {
       await this.player.ensure(24000)
       const started = await this.post('start', { sessionId, ttsMode: this.state.ttsMode })

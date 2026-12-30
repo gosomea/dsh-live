@@ -14,7 +14,8 @@
 
 ## 功能
 
-- **Live 入口在输入框右下角**：位于模型选择器与发送键之间，和 Codex 的语音入口同排对齐。点击进入持续聆听；`Ctrl+Shift+L` 可在任意位置开关。
+- **Live 入口在输入框右下角**：位于模型选择器与发送键之间，和 Codex 的语音入口同排对齐；`Ctrl+Shift+L` 可在任意位置开关。
+- **工作台直接停靠在 DSH 右侧栏**：点击 Live 会自动在原生右侧 Sidebar 打开 `DSH Live` 标签并展开右栏，会话区让出空间，不再用悬浮弹窗遮挡对话。右栏可以正常折叠、拖动宽度、切标签或全屏；折叠后 Live 继续运行，点输入框状态条上的「打开右侧 Live 面板」即可重新展开。
 - **全双工开口即打断（EchoGuard）**：
   - 播放时麦克风不会静音，仍持续采集 16 kHz 单声道音频；
   - 把当前页实际播放的 TTS PCM 通知给 EchoGuard，锁定扬声器→麦克风延迟后做 NLMS 自适应消除；
@@ -29,8 +30,9 @@
   - 切到系统朗读后，Host **不会调用官方 TTS 合成**，云端不会收到朗读请求，也不会为其计费；
   - 选择保存在 `localStorage`，切换立即停掉当前播放并作用于后续句子。
 - **语音工作台 UI**：
-  - 悬浮大面板（桌面约 760px 宽），以动画头像“小澜”为视觉中心：眼睛、腮红、嘴部和环形律动随 `starting / listening / recognizing / thinking / speaking / muted` 状态变化；
+  - 作为 DSH 原生右侧栏标签页铺满整列（约 360–650px 自适应），以动画头像“小澜”为视觉中心：眼睛、腮红、嘴部和环形律动随 `starting / listening / recognizing / thinking / speaking / muted` 状态变化；
   - 显示实时识别引擎、当前朗读引擎、音色、计时、全双工回声护栏状态、你和助手的字幕；
+  - 未开始时显示待机工作台（开始按钮、ASR/TTS/全双工概览、快捷键提示）；结束 Live 后保留该标签，方便再次开始；
   - 右上角齿轮/朗读引擎胶囊打开设置抽屉：两张大卡片切换官方/免费，官方可选 Stella/Tide，系统朗读可选本机中文声音；
   - 输入框内保留全宽状态条（语音球、音量波形、状态、静音、打断、结束）；
   - 支持浅色/深色主题、容器窄屏降级和 `prefers-reduced-motion`。
@@ -118,13 +120,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/setup-qwen3-asr.ps1
 ## 使用
 
 1. 在任意对话的输入框右下角点击 **Live**（或按 `Ctrl+Shift+L`）。
-2. 第一次使用允许浏览器访问麦克风；大面板出现后直接说话。
+2. 第一次使用允许浏览器访问麦克风；右侧栏会自动展开 `DSH Live` 工作台，直接说话即可。
 3. 说完稍停约 1 秒，插件自动识别并把文字发进当前会话；回答按句朗读，同时显示在对话区与面板字幕里。
 4. 回答时**直接开口**即可打断朗读；EchoGuard 不会把 AI 自己的声音当成人声。也可以点面板里的「打断」。
 5. 点右上角**齿轮**或朗读引擎胶囊打开「朗读设置」：
    - 选 **官方 DeepSeek TTS**：可切换 `女声 · Stella` / `男声 · Tide`，会按字符计费；
    - 选 **系统朗读**：选择本机中文声音（如 Huihui / Kangkang / Yaoyao），完全免费，Host 不再请求官方 TTS。
-6. 点面板或状态条里的**结束 Live**，或按 `Esc`（焦点不在输入框时）退出。
+6. 点面板或状态条里的**结束 Live**，或按 `Esc`（焦点不在输入框时）退出；结束后右侧栏停留在 Live 待机页，可随时再次开始，也可以关闭该标签。
 
 | 状态 | 含义 |
 | --- | --- |
@@ -175,26 +177,28 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/setup-qwen3-asr.ps1
 - `src/client/pcm-player.ts`：24 kHz 连续 AudioWorklet 播放，同时把参考 PCM 与墙钟时间送给 EchoGuard。
 - `src/client/audio-capture.ts`：16 kHz 采音、回声处理、自适应噪声门、VAD 与打断确认。
 - `src/client/runtime.ts`：浏览器状态机、Voice Input、Session prompt、SSE 事件、TTS 模式/音色设置和系统朗读队列。
-- `src/client/LiveControl.tsx` + `styles.ts`：右下角入口、全宽状态条、760px 语音工作台、动画头像与设置抽屉。
+- `src/client/LivePanel.tsx` + `styles.ts`：右侧栏语音工作台（动画头像、字幕、设置抽屉、待机页）以及旧版宿主可用的悬浮回退布局。
+- `src/client/LiveControl.tsx`：输入框右下角的 Live 入口、全宽状态条与「打开右侧面板」按钮。
+- `src/client.tsx`：通过 DSH 官方 `sidebarRightTabs.register` / `sidebar.right.pane.tab` 注册 `DSH Live` 标签类型、正文与标题，并在 `start()` 时自动打开。
 
 ## 已验证范围
 
 2026-12-29 / 30 在本机完成：
 
-- **28 个单元测试**全部通过：分句、公式口语化、WAV、音频帧重对齐、打断 epoch、订阅释放、音色切换、官方/系统 TTS 模式、Qwen provider 与 JSON-line 协议、NLMS/延迟估计/纯回声/双讲判定；`npm run check`、`npm run build` 通过。
+- **30 个单元测试**全部通过：分句、公式口语化、WAV、音频帧重对齐、打断 epoch、订阅释放、音色切换、官方/系统 TTS 模式、Qwen provider 与 JSON-line 协议、NLMS/延迟估计/纯回声/双讲判定、因果延迟锁定与长间隔重训练；`npm run check`、`npm run build` 通过。
 - **Qwen3-ASR 1.7B sidecar 实测（RTX 5070，CUDA 13，bfloat16）**：模型加载 23 秒；3.93 秒问题识别 **277 ms**，4.43 秒问题 **386 ms**；两段合成中文问题均逐字正确。
 - **全双工回灌台架（Playwright + 假麦克风 + 页面级真实 TTS 环回）**：把页面实际推入 `AudioWorklet` 的 TTS PCM 以 110 ms 延迟、0.62 增益、17 ms 反射混回麦克风，再加入合成中文人声：
-  - **纯回声**：完整播放 78 帧，`interrupts` 增量 **0**，无额外用户消息；
-  - **朗读中真人插话**：2 秒处混入真人问题，朗读中被正确打断 **1 次**，随后识别「我想先问，第一步应该怎么做？」并完成下一轮回答，第二答无自打断；
-  - **连续两轮**：第一答完成后继续追问「那第二步呢？」，两轮字幕/音频完整，`interrupts` 增量 **0**；
+- **纯回声**：最近一轮完整播放 90 帧，`interrupts` 增量 **0**，无额外用户消息；
+- **朗读中真人插话**：2 秒处混入真人问题，朗读中被正确打断 **1 次**，随后识别「我想先问，第一步应该怎么做？」并完成下一轮回答，第二答无自打断；
+- **连续两轮**：第一答完成后继续追问「那第二步呢？」，长间隔后再次开播会重新收敛回声消除并抑制开场误判，实测 `interrupts` 增量 **0**；
   - **免费系统朗读**：Host `ttsMode=system`，`audioFrames` 增量 **0**，仅调用浏览器 `speechSynthesis` 一次并正常结束，识别→回答→回到聆听全链路通过。
 - **朗读设置**：官方 ↔ 系统即时切换，Host 模式同步，`localStorage` 持久化，刷新页面后保持；本机识别到 Huihui / Kangkang / Yaoyao 三个离线中文声音。
-- **界面**：浅色/深色主题截图验证，头像、状态、字幕、设置抽屉、底部控制均在视口内；居中输入框的新会话场景在打开设置时切换为紧凑抽屉，不裁切按钮。
+- **右侧栏界面**：真实 DSH Web 页面验证 `dsh-live-hud` 位于 `[data-sidebar-right-panel]` 内、`data-mode="sidebar"`；列宽 648px 与强制 360px 两种宽度下无横向溢出；折叠右栏后 Live 保持 active，状态条面板按钮可重新展开；浅色/深色主题、设置抽屉、待机页与结束后的底部控制均正常。
 - **隔离 DSH `0.3.0-rc.4` Host**：复用日常 profile 的 OpenCode Go / DeepSeek V4.1 Flash 路由，`qwen3-asr` 被 `autoOrder` 选中，HUD 显示 `Qwen3-ASR 1.7B`；`dsh-live` 通过 `link:` 安装。
 
 **未覆盖 / 已知限制**：
 
-- 还没有用真人对着物理麦克风和真实房间扬声器验收；不同 Windows 音频驱动、蓝牙延迟、外放音量会改变回声路径。当前 EchoGuard 在每轮开场会用约 0.9 秒参考音频锁定并收敛；仍建议外放音量适中，若环境特别吵可戴耳机或点「打断」。
+- 还没有用真人对着物理麦克风和真实房间扬声器验收；不同 Windows 音频驱动、蓝牙延迟、外放音量会改变回声路径。当前 EchoGuard 在每轮开场会用约 0.9 秒参考音频锁定并收敛，延迟锁定会取偏早峰值以保留因果余量；仍建议外放音量适中，若环境特别吵可戴耳机或点「打断」。
 - 浏览器系统朗读依赖操作系统语音和浏览器的 `speechSynthesis` 实现；无中文系统声音时会退回浏览器默认声音。
 - Qwen3-ASR 是整段离线识别（VAD 收句后调用），没有流式逐字稿；首次加载模型约 10–26 秒。
 - Qwen sidecar 常驻约 4 GB 显存；可用 `qwen3Asr.warmOnLoad: false` 或 `DSH_QWEN3_ASR_DISABLED=1` 关闭/延迟加载。

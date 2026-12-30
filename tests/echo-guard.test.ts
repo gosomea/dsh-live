@@ -134,3 +134,42 @@ test('EchoGuard stays silent for pure echo even without a reference (system spee
   }
   assert.equal(doubleTalkFrames, 0)
 })
+
+test('delay lock prefers a causal lag under periodic speech ambiguity', () => {
+  const reference = voicedSignal(1.2, 5, 180)
+  const delay = 1760
+  const echo = echoOf(reference, delay, 0.6)
+  const found = estimateBulkDelay(echo, reference, { maxLag: 3200, preferEarly: true })
+  assert.ok(found.lag <= delay + 8, `lock must not overshoot the direct echo path: ${found.lag} > ${delay}`)
+  assert.ok(found.lag >= delay - 240, `lock drifted too early: ${found.lag}`)
+  assert.ok(found.peak > 0.85)
+})
+
+test('EchoGuard retrains after a long answer gap without flagging the next echo onset', () => {
+  const firstRef = voicedSignal(1.6, 11, 175)
+  const firstEcho = echoOf(firstRef, 1280, 0.6)
+  const guard = new EchoGuard()
+  // Add frames individually to match player push timing, then emulate a long pause.
+  let falseFrames = 0
+  let firstEnd = 0
+  for (let frame = 0; frame * 1024 + 1024 <= firstRef.length; frame++) {
+    const offset = frame * 1024
+    const frameStart = (offset / RATE) * 1000
+    guard.addReference(firstRef.subarray(offset, offset + 1024), frameStart)
+    guard.setPlaybackActive(true, frameStart)
+    if (guard.process(firstEcho.subarray(offset, offset + 1024), frameStart).doubleTalk) falseFrames++
+    firstEnd = frameStart + 64
+  }
+  guard.setPlaybackActive(false, firstEnd)
+  const secondStart = firstEnd + 9000
+  const secondRef = voicedSignal(1.6, 12, 190)
+  const secondEcho = echoOf(secondRef, 1440, 0.6)
+  for (let frame = 0; frame * 1024 + 1024 <= secondRef.length; frame++) {
+    const offset = frame * 1024
+    const frameStart = secondStart + (offset / RATE) * 1000
+    guard.addReference(secondRef.subarray(offset, offset + 1024), frameStart)
+    guard.setPlaybackActive(true, frameStart)
+    if (guard.process(secondEcho.subarray(offset, offset + 1024), frameStart).doubleTalk) falseFrames++
+  }
+  assert.equal(falseFrames, 0)
+})

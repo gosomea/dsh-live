@@ -138,11 +138,11 @@ export class EchoGuard {
   constructor(options: EchoGuardOptions = {}) {
     this.sampleRate = Math.max(8000, options.sampleRate ?? SAMPLE_RATE)
     this.tailMs = Math.max(0, options.tailMs ?? 420)
-    this.gateRatio = Math.pow(10, (options.gateDb ?? 5) / 20)
+    this.gateRatio = Math.pow(10, (options.gateDb ?? 6) / 20)
     this.warmupMs = Math.max(0, options.warmupMs ?? 620)
     this.calibrationMs = Math.max(0, options.calibrationMs ?? 900)
     this.minAbsoluteRms = Math.max(0.002, options.minAbsoluteRms ?? 0.04)
-    this.aec = new NlmsAec({ filterLength: 1024, delay: 0, step: 0.1 })
+    this.aec = new NlmsAec({ filterLength: 1280, delay: 0, step: 0.1 })
   }
 
   reset(): void {
@@ -214,14 +214,14 @@ export class EchoGuard {
       if (!this.playing) {
         this.playing = true
         this.playbackBeganAt = nowMs
-        if (nowMs - this.lastActiveAt > 5000) {
-          this.echoFloorRms = 0
+        if (this.delayLocked && nowMs - this.lastActiveAt > 1200) {
+          // A new answer after a real pause: retrain the FIR from a clean state
+          // while suppressing barge-in for the brief convergence window.
+          this.lockTrainMs = 0
+          this.aec.reset()
           this.peakRms = 0
-          this.residualHistory = []
-          this.referenceHistory = []
-          this.estimateMic = []
-          this.estimateRef = []
-          this.lastEstimateAt = 0
+          this.candidateStreak = 0
+          this.lastDoubleTalk = false
         }
       }
       this.lastActiveAt = nowMs
@@ -259,6 +259,10 @@ export class EchoGuard {
 
   recentFrames(limit = 500): readonly EchoGuardTraceFrame[] {
     return this.trace.slice(-limit)
+  }
+
+  getReferenceTimeline(): readonly { startWallMs: number; length: number }[] {
+    return this.segments.map(segment => ({ startWallMs: segment.startWallMs, length: segment.samples.length }))
   }
 
   /**
@@ -400,8 +404,8 @@ export class EchoGuard {
     // the sound; a small residual bump is echo leakage, not double-talk.
     // Real speech over playback pushes raw-vs-residual energy below that.
     const aecExplainsSignal = useAec
-      && referenceEnergy > 0.008
-      && this.echoReductionDb > 7
+      && referenceEnergy > 0.012
+      && this.echoReductionDb > 2.5
     const candidateRaw = !inWarmup
       && !invalid
       && this.peakRms > threshold
@@ -527,12 +531,19 @@ export class EchoGuard {
     const estimate = estimateBulkDelay(
       Float32Array.from(this.estimateMic),
       Float32Array.from(this.estimateRef),
-      { sampleRate: this.sampleRate, maxLag: Math.round(this.sampleRate * 0.3), downsample: 4 },
+      {
+        sampleRate: this.sampleRate,
+        maxLag: Math.round(this.sampleRate * 0.3),
+        downsample: 4,
+        preferEarly: true,
+      },
     )
     this.lastEstimateAt = nowMs
     this.lastDelayPeak = estimate.peak
     if (estimate.peak > 0.38) {
-      this.delaySamples = estimate.lag
+      // A few ms of causal headroom lets the causal FIR model any residual
+      // arrival instead of chasing a non-causal reference by a pitch period.
+      this.delaySamples = Math.max(0, estimate.lag - 384)
       this.delayLocked = true
       this.aec.reset()
       this.echoFloorRms = 0
