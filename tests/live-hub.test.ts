@@ -54,6 +54,25 @@ function fakeTts(sampleRate = 24000): TextToSpeechLike {
   return service
 }
 
+function chunkedTts(chunks: readonly Uint8Array[], sampleRate = 24000): TextToSpeechLike {
+  return {
+    snapshot: () => ({
+      selected: 'fake-tts',
+      providers: [{
+        id: 'fake-tts',
+        voice: 'stella',
+        voices: ['stella'],
+        audio: { sampleRate },
+        availability: { phase: 'ready' },
+      }],
+    }),
+    resolve: (input) => input,
+    async *synthesize() {
+      for (const chunk of chunks) yield chunk
+    },
+  }
+}
+
 async function until(check: () => boolean, timeoutMs = 1000): Promise<void> {
   const start = Date.now()
   while (!check()) {
@@ -109,6 +128,32 @@ test('speak emits caption, streamed PCM frames and idle in order', async () => {
   assert.equal(hub.stats.audioFrames, 2)
 })
 
+test('arbitrary provider byte chunks are re-framed into sample-aligned 100 ms PCM frames', async () => {
+  const hub = new LiveHub()
+  const sizes = [1001, 1001, 3333, 4800, 1234, 9001]
+  const parts = sizes.map((size, index) => new Uint8Array(size).fill(index + 1))
+  const total = Buffer.concat(parts.map(part => Buffer.from(part)))
+  hub.setTts(chunkedTts(parts))
+  const { res, events } = fakeResponse()
+  hub.subscribe('s1', res)
+  hub.start('s1')
+  const epoch = hub.beginStream('s1') as number
+  hub.speak('s1', epoch, '测试。')
+  await until(() => events.some(event => event.event === 'tts-idle'))
+  const frames = events
+    .filter(event => event.event === 'audio')
+    .map(event => Buffer.from(event.data.pcm, 'base64'))
+  assert.ok(frames.length > 1)
+  for (const frame of frames.slice(0, -1)) assert.equal(frame.length, 4800)
+  const last = frames.at(-1) as Buffer
+  assert.ok(last.length > 0 && last.length < 4800)
+  assert.equal(last.length % 2, 0)
+  const joined = Buffer.concat(frames)
+  assert.equal(joined.length, total.length)
+  assert.ok(joined.equals(total))
+  assert.ok(hub.stats.oddRawChunks >= 2)
+})
+
 test('interrupt mutes the current epoch and clears queued speech', async () => {
   const hub = new LiveHub()
   hub.setTts(fakeTts())
@@ -136,5 +181,48 @@ test('turn-ended is published only for the active session and the last subscribe
   assert.ok(events.some(event => event.event === 'tts-idle'))
   unsubscribe()
   assert.equal(hub.activeSessionId(), null)
+})
+
+test('system TTS mode emits captions without calling the official provider', async () => {
+  const hub = new LiveHub()
+  let synthCalls = 0
+  const tts = fakeTts()
+  tts.synthesize = async function* () {
+    synthCalls++
+    yield new Uint8Array(4800)
+  }
+  hub.setTts(tts)
+  const { res, events } = fakeResponse()
+  hub.subscribe('s1', res)
+  hub.start('s1', 'system')
+  assert.equal(hub.currentTtsMode(), 'system')
+  const epoch = hub.beginStream('s1') as number
+  hub.speak('s1', epoch, '免费朗读。')
+  hub.turnEnded('s1')
+  await until(() => events.some(event => event.event === 'tts-idle'))
+  assert.equal(synthCalls, 0)
+  assert.equal(events.some(event => event.event === 'audio-start'), false)
+  assert.ok(events.some(event => event.event === 'audio' ) === false)
+  const sentence = events.find(event => event.event === 'sentence')
+  assert.equal(sentence?.data.tts, false)
+  assert.equal(sentence?.data.ttsMode, 'system')
+})
+
+test('switching TTS mode keeps the turn epoch alive and uses the new mode for later sentences', async () => {
+  const hub = new LiveHub()
+  const tts = fakeTts()
+  hub.setTts(tts)
+  const { res, events } = fakeResponse()
+  hub.subscribe('s1', res)
+  hub.start('s1')
+  const epoch = hub.beginStream('s1') as number
+  const nextMode = hub.setTtsMode('s1', 'system')
+  assert.equal(nextMode, 'system')
+  assert.ok(events.some(event => event.event === 'tts-mode' && event.data.ttsMode === 'system'))
+  hub.speak('s1', epoch, '切换后仍然能朗读。')
+  await until(() => events.some(event => event.event === 'sentence' && event.data.text.includes('切换后')))
+  assert.equal(hub.setTtsMode('s1', 'official'), 'official')
+  assert.equal(hub.currentTtsMode(), 'official')
+  assert.throws(() => hub.setTtsMode('missing', 'system'), /not active/)
 })
 

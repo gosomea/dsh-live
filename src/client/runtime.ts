@@ -8,12 +8,44 @@
  */
 import { MicCapture } from './audio-capture.ts'
 import { bytesToBase64, encodeWavPcm16 } from './audio-dsp.ts'
+import { EchoGuard } from './echo-guard.ts'
 import { PcmPlayer } from './pcm-player.ts'
 
 const API_BASE = '/dsh-live'
 const MAX_CAPTION_CHARS = 900
 const TURN_WATCHDOG_MS = 90000
 const ERROR_DISMISS_MS = 8000
+const TTS_MODE_STORAGE_KEY = 'dsh-live:tts-mode'
+const SYSTEM_VOICE_STORAGE_KEY = 'dsh-live:system-voice'
+
+export type TtsMode = 'official' | 'system'
+
+export interface SystemVoiceOption {
+  readonly uri: string
+  readonly name: string
+  readonly lang: string
+  readonly local: boolean
+}
+
+function readSetting(key: string): string {
+  try {
+    return typeof localStorage === 'undefined' ? '' : localStorage.getItem(key) ?? ''
+  } catch {
+    return ''
+  }
+}
+
+function writeSetting(key: string, value: string): void {
+  try {
+    if (typeof localStorage !== 'undefined') localStorage.setItem(key, value)
+  } catch {
+    // Private browsing can refuse storage; the in-memory choice still works.
+  }
+}
+
+function initialTtsMode(): TtsMode {
+  return readSetting(TTS_MODE_STORAGE_KEY) === 'system' ? 'system' : 'official'
+}
 
 interface SpeechResultLike {
   readonly ok?: boolean
@@ -75,6 +107,9 @@ export interface LiveUiState {
   readonly asrProvider: string
   readonly ttsVoice: string
   readonly ttsVoices: readonly string[]
+  readonly ttsMode: TtsMode
+  readonly systemVoice: string
+  readonly systemVoices: readonly SystemVoiceOption[]
 }
 
 export interface InputActionsLike {
@@ -97,6 +132,9 @@ const INITIAL_STATE: LiveUiState = {
   asrProvider: '',
   ttsVoice: '',
   ttsVoices: [],
+  ttsMode: initialTtsMode(),
+  systemVoice: readSetting(SYSTEM_VOICE_STORAGE_KEY),
+  systemVoices: [],
 }
 
 function messageOf(error: unknown): string {
@@ -122,6 +160,7 @@ export class LiveRuntime {
   private state: LiveUiState = INITIAL_STATE
   private readonly listeners = new Set<() => void>()
   private readonly player = new PcmPlayer()
+  private readonly echoGuard = new EchoGuard()
   private readonly ctx: unknown
   private mic: MicCapture | null = null
   private eventSource: EventSource | null = null
@@ -143,9 +182,27 @@ export class LiveRuntime {
   private synthVoice: SpeechSynthesisVoice | null = null
   private speechService: SpeechRemoteLike | undefined
   private speechCatalog: SpeechCatalogLike | null = null
+  private systemVoicesBound = false
+  private systemVoicesChanged: (() => void) | null = null
 
   constructor(ctx: unknown) {
     this.ctx = ctx
+    this.player.setReferenceListener((samples, startWallMs) => {
+      this.echoGuard.addReference(samples, startWallMs)
+    })
+    if (readSetting('dsh-live:debug') === '1' && typeof window !== 'undefined') {
+      ;(window as unknown as { __dshLiveDebug?: unknown }).__dshLiveDebug = {
+        getState: () => this.state,
+        getEcho: () => this.mic?.echoSnapshot ?? this.echoGuard.snapshot(),
+        getEchoTrace: () => this.echoGuard.recentFrames(500),
+        getPlayback: () => ({
+          idle: this.player.isIdle(),
+          audioOpen: this.audioOpen,
+          synthBusy: this.synthBusy,
+          playerLevel: this.player.level(),
+        }),
+      }
+    }
   }
 
   readonly subscribe = (listener: () => void): (() => void) => {
@@ -203,6 +260,9 @@ export class LiveRuntime {
     this.ttsIdle = true
     this.stopSynth()
     this.player.stopAll()
+    this.echoGuard.reset()
+    this.bindSystemVoices()
+    this.refreshSystemVoices()
     this.patch({
       active: true,
       phase: 'starting',
@@ -218,9 +278,11 @@ export class LiveRuntime {
     })
     try {
       await this.player.ensure(24000)
-      const started = await this.post('start', { sessionId })
+      const started = await this.post('start', { sessionId, ttsMode: this.state.ttsMode })
       if (ticket !== this.ticket) return
       this.applyTtsInfo(started.tts)
+      const hostMode = this.ttsModeValue(started.ttsMode)
+      if (hostMode !== null && hostMode !== this.state.ttsMode) this.commitTtsMode(hostMode)
       const asr = started.asr as { available?: boolean; state?: string } | undefined
       if (asr?.available === true && (asr.state === 'loading' || asr.state === 'cold')) {
         this.patch({ notice: 'Qwen3-ASR 正在加载模型，第一次识别可能要等十几秒…' })
@@ -235,7 +297,11 @@ export class LiveRuntime {
         },
         onSpeechStart: () => {
           if (this.mic !== mic || !this.state.active || this.state.muted) return
-          if (this.state.phase === 'speaking' || this.state.phase === 'thinking') void this.interrupt('barge-in')
+          if (
+            this.state.phase === 'speaking'
+            || this.state.phase === 'thinking'
+            || this.isPlaybackActive()
+          ) void this.interrupt('barge-in')
           else if (this.state.notice !== '') this.patch({ notice: '' })
         },
         onSpeechEnd: (samples) => {
@@ -246,7 +312,7 @@ export class LiveRuntime {
           if (this.mic !== mic) return
           void this.failLive(describeStartError(error))
         },
-      })
+      }, this.echoGuard)
       this.mic = mic
       await mic.start()
       if (ticket !== this.ticket) {
@@ -254,6 +320,7 @@ export class LiveRuntime {
         return
       }
       this.patch({ phase: 'listening', level: 0 })
+      this.refreshPlaybackSignal()
       this.startTicker()
     } catch (error) {
       if (ticket !== this.ticket) return
@@ -291,6 +358,7 @@ export class LiveRuntime {
     this.player.stopAll()
     this.audioOpen = false
     this.ttsIdle = true
+    this.refreshPlaybackSignal()
     if (this.state.phase === 'speaking' || this.state.phase === 'thinking') {
       this.patch({ phase: 'listening', level: 0 })
     }
@@ -306,18 +374,74 @@ export class LiveRuntime {
     const muted = !this.state.muted
     this.mic?.setMuted(muted)
     this.patch({ muted, level: 0 })
-    if (muted) this.stopSynth()
+    if (muted) {
+      this.stopSynth()
+      this.refreshPlaybackSignal()
+    }
   }
 
-  /** Cycle through the TTS provider's voices (stella ↔ tide for DeepSeek TTS). */
+  /** Switch between billable DeepSeek TTS and the browser's free local voices. */
+  async setTtsMode(mode: TtsMode): Promise<void> {
+    if (mode !== 'official' && mode !== 'system') return
+    if (this.state.ttsMode === mode) return
+    this.commitTtsMode(mode)
+    this.stopSynth()
+    this.player.stopAll()
+    this.audioOpen = false
+    this.ttsIdle = true
+    this.synthVoice = null
+    if (this.state.phase === 'speaking') this.patch({ phase: this.turnEnded ? 'listening' : 'thinking', level: 0 })
+    this.refreshPlaybackSignal()
+    if (mode === 'system') this.refreshSystemVoices()
+    const sessionId = this.state.sessionId
+    if (sessionId !== null && this.state.active) {
+      try {
+        const response = await this.post('tts-mode', { sessionId, ttsMode: mode })
+        this.applyTtsInfo(response.tts)
+      } catch (error) {
+        this.patch({ notice: `切换朗读方式失败：${messageOf(error)}` })
+      }
+    }
+  }
+
+  selectSystemVoice(uri: string): void {
+    const found = this.state.systemVoices.some(voice => voice.uri === uri)
+    if (!found) return
+    writeSetting(SYSTEM_VOICE_STORAGE_KEY, uri)
+    this.synthVoice = null
+    this.stopSynth()
+    this.refreshPlaybackSignal()
+    this.patch({ systemVoice: uri })
+  }
+
+  /** Cycle through the voices of the active speech engine. */
   async cycleVoice(): Promise<void> {
+    if (this.state.ttsMode === 'system') {
+      const voices = this.state.systemVoices
+      if (voices.length < 2) return
+      const index = voices.findIndex(voice => voice.uri === this.state.systemVoice)
+      const next = voices[(index + 1) % voices.length]
+      if (next !== undefined) this.selectSystemVoice(next.uri)
+      return
+    }
     const sessionId = this.state.sessionId
     const voices = this.state.ttsVoices
     if (sessionId === null || !this.state.active || !this.state.ttsAvailable || voices.length < 2) return
     const index = voices.indexOf(this.state.ttsVoice)
     const next = voices[(index + 1) % voices.length] as string
+    await this.selectOfficialVoice(next)
+  }
+
+  async selectOfficialVoice(voice: string): Promise<void> {
+    const sessionId = this.state.sessionId
+    if (
+      sessionId === null
+      || !this.state.active
+      || !this.state.ttsAvailable
+      || !this.state.ttsVoices.includes(voice)
+    ) return
     try {
-      const response = await this.post('voice', { sessionId, voice: next })
+      const response = await this.post('voice', { sessionId, voice })
       this.applyTtsInfo(response.tts)
     } catch (error) {
       this.patch({ notice: `切换音色失败：${messageOf(error)}` })
@@ -336,6 +460,15 @@ export class LiveRuntime {
   async dispose(): Promise<void> {
     this.ticket++
     this.detachTimers()
+    if (this.systemVoicesBound && this.systemVoicesChanged !== null) {
+      try {
+        window.speechSynthesis?.removeEventListener?.('voiceschanged', this.systemVoicesChanged)
+      } catch {
+        // ignore
+      }
+    }
+    this.systemVoicesBound = false
+    this.systemVoicesChanged = null
     await this.cleanupAudio()
     await this.player.close()
   }
@@ -407,6 +540,85 @@ export class LiveRuntime {
     })
   }
 
+  private ttsModeValue(value: unknown): TtsMode | null {
+    return value === 'official' || value === 'system' ? value : null
+  }
+
+  private commitTtsMode(mode: TtsMode): void {
+    writeSetting(TTS_MODE_STORAGE_KEY, mode)
+    this.patch({ ttsMode: mode })
+  }
+
+  private bindSystemVoices(): void {
+    if (this.systemVoicesBound || typeof window === 'undefined' || window.speechSynthesis === undefined) return
+    const synth = window.speechSynthesis
+    if (typeof synth.addEventListener !== 'function') return
+    this.systemVoicesChanged = () => this.refreshSystemVoices()
+    try {
+      synth.addEventListener('voiceschanged', this.systemVoicesChanged)
+      this.systemVoicesBound = true
+    } catch {
+      this.systemVoicesChanged = null
+    }
+  }
+
+  private refreshSystemVoices(): void {
+    if (typeof window === 'undefined' || window.speechSynthesis === undefined) {
+      this.patch({ systemVoices: [], systemVoice: '' })
+      return
+    }
+    let raw: SpeechSynthesisVoice[] = []
+    try {
+      raw = window.speechSynthesis.getVoices()
+    } catch {
+      raw = []
+    }
+    const seen = new Set<string>()
+    const voices: SystemVoiceOption[] = []
+    for (const voice of raw) {
+      const uri = voice.voiceURI || voice.name
+      if (seen.has(uri)) continue
+      if (!/^(zh|cmn|yue)/i.test(voice.lang) && !/Chinese|中文|普通话/i.test(voice.name)) continue
+      seen.add(uri)
+      voices.push({
+        uri,
+        name: voice.name.replace(/^Microsoft\s+/i, '').replace(/\s*-\s*Chinese.*$/i, '').trim() || voice.name,
+        lang: voice.lang,
+        local: voice.localService === true,
+      })
+    }
+    voices.sort((left, right) => {
+      if (left.local !== right.local) return left.local ? -1 : 1
+      const leftMandarin = /^zh[-_]CN/i.test(left.lang) ? 0 : 1
+      const rightMandarin = /^zh[-_]CN/i.test(right.lang) ? 0 : 1
+      if (leftMandarin !== rightMandarin) return leftMandarin - rightMandarin
+      return left.name.localeCompare(right.name, 'zh-CN')
+    })
+    let selected = this.state.systemVoice
+    if (!voices.some(voice => voice.uri === selected)) {
+      selected = voices.find(voice => voice.local && /Xiaoxiao|Huihui|Yaoyao|Xiaoyi|Kangkang/i.test(voice.name))?.uri
+        ?? voices.find(voice => voice.local)?.uri
+        ?? voices[0]?.uri
+        ?? ''
+    }
+    if (selected !== '' && selected !== this.state.systemVoice) writeSetting(SYSTEM_VOICE_STORAGE_KEY, selected)
+    const previousSelected = this.state.systemVoice
+    this.patch({ systemVoices: voices, systemVoice: selected })
+    if (previousSelected !== selected) this.synthVoice = null
+  }
+
+  private isPlaybackActive(): boolean {
+    // `audioOpen` means the TTS stream exists, not that sound is leaving the
+    // speakers yet. The provider can take hundreds of ms to produce its first
+    // frame; starting echo warm-up on audio-start would expire the calibration
+    // window before a single echo sample exists.
+    return this.synthBusy || this.currentSynth !== null || !this.player.isIdle()
+  }
+
+  private refreshPlaybackSignal(): void {
+    this.mic?.setPlaybackActive(this.state.active && this.isPlaybackActive())
+  }
+
   private async refreshSpeechInfo(): Promise<void> {
     const speech = this.speechRemote()
     if (speech === undefined || typeof speech.catalog !== 'function') return
@@ -459,6 +671,7 @@ export class LiveRuntime {
     const mic = this.mic
     this.mic = null
     if (mic !== null) {
+      mic.setPlaybackActive(false)
       try {
         await mic.stop()
       } catch {
@@ -647,11 +860,15 @@ export class LiveRuntime {
 
     on('hello', (data) => {
       this.applyTtsInfo(data.tts)
+      const hostMode = this.ttsModeValue(data.ttsMode)
+      if (hostMode !== null && hostMode !== this.state.ttsMode) this.applyRemoteTtsMode(hostMode)
       if (!this.state.active) return
       if (data.activeSessionId !== sessionId) {
-        void this.post('start', { sessionId }).then((started) => {
+        void this.post('start', { sessionId, ttsMode: this.state.ttsMode }).then((started) => {
           if (this.eventSource !== source) return
           this.applyTtsInfo(started.tts)
+          const mode = this.ttsModeValue(started.ttsMode)
+          if (mode !== null && mode !== this.state.ttsMode) this.applyRemoteTtsMode(mode)
         }).catch(() => undefined)
       }
       if (this.state.notice === '语音通道重连中…') this.patch({ notice: '' })
@@ -677,25 +894,30 @@ export class LiveRuntime {
       this.clearWatchdog()
       const assistantText = this.state.assistantText === '' ? text : `${this.state.assistantText} ${text}`
       this.patch({ assistantText: assistantText.slice(-MAX_CAPTION_CHARS), notice: '' })
-      if (data.tts !== true || !this.state.ttsAvailable) this.speakFallback(text)
+      if (this.state.ttsMode === 'system' || data.tts !== true || !this.state.ttsAvailable) this.speakFallback(text)
     })
     on('audio-start', (data) => {
       if (!this.state.active || data.sessionId !== sessionId) return
+      if (this.state.ttsMode !== 'official') return
       this.audioOpen = true
       this.ttsIdle = false
       this.clearWatchdog()
       if (this.synthBusy || this.synthQueue.length > 0) this.stopSynth()
       this.player.setSampleRate(typeof data.sampleRate === 'number' && data.sampleRate > 0 ? data.sampleRate : 24000)
       this.patch({ phase: 'speaking', ttsAvailable: true, notice: '' })
+      this.refreshPlaybackSignal()
     })
     on('audio', (data) => {
       if (!this.state.active || data.sessionId !== sessionId) return
+      if (this.state.ttsMode !== 'official') return
       if (typeof data.pcm !== 'string') return
       this.player.pushBase64(data.pcm)
+      this.refreshPlaybackSignal()
     })
     on('audio-end', (data) => {
       if (!this.state.active || data.sessionId !== sessionId) return
       this.audioOpen = false
+      this.refreshPlaybackSignal()
     })
     on('tts-idle', (data) => {
       if (!this.state.active || data.sessionId !== sessionId) return
@@ -703,6 +925,8 @@ export class LiveRuntime {
     })
     on('tts-error', (data) => {
       if (!this.state.active || data.sessionId !== sessionId) return
+      this.audioOpen = false
+      this.refreshPlaybackSignal()
       this.patch({ ttsAvailable: false })
       const text = typeof data.text === 'string' ? data.text : ''
       if (text !== '') this.speakFallback(text)
@@ -712,12 +936,26 @@ export class LiveRuntime {
       if (!this.state.active || data.sessionId !== sessionId) return
       this.turnEnded = true
       this.clearWatchdog()
-      if (this.state.phase === 'thinking' && !this.audioOpen && !this.synthBusy && this.player.isIdle()) {
+      if (
+        this.state.phase === 'thinking'
+        && this.ttsIdle
+        && !this.audioOpen
+        && !this.synthBusy
+        && this.player.isIdle()
+      ) {
         this.patch({ phase: 'listening' })
       }
     })
     on('tts-info', (data) => {
       this.applyTtsInfo(data.tts)
+      const hostMode = this.ttsModeValue(data.ttsMode)
+      if (hostMode !== null && hostMode !== this.state.ttsMode) this.applyRemoteTtsMode(hostMode)
+    })
+    on('tts-mode', (data) => {
+      if (!this.state.active || data.sessionId !== sessionId) return
+      const mode = this.ttsModeValue(data.ttsMode)
+      this.applyTtsInfo(data.tts)
+      if (mode !== null && mode !== this.state.ttsMode) this.applyRemoteTtsMode(mode)
     })
     source.onerror = () => {
       if (this.eventSource === source && this.state.active) this.patch({ notice: '语音通道重连中…' })
@@ -748,7 +986,11 @@ export class LiveRuntime {
     try {
       if (this.synthVoice === null) {
         const voices = synth.getVoices()
-        this.synthVoice = voices.find(voice => /zh[-_]CN/i.test(voice.lang) && /Xiaoxiao|Huihui|Yaoyao|Xiaoyi|Yunxi|Natural/i.test(voice.name))
+        const requested = this.state.systemVoice
+        this.synthVoice = (requested === ''
+          ? undefined
+          : voices.find(voice => voice.voiceURI === requested || voice.name === requested))
+          ?? voices.find(voice => /zh[-_]CN/i.test(voice.lang) && /Xiaoxiao|Huihui|Yaoyao|Xiaoyi|Yunxi|Natural/i.test(voice.name))
           ?? voices.find(voice => /zh/i.test(voice.lang))
           ?? null
       }
@@ -763,10 +1005,12 @@ export class LiveRuntime {
       this.currentSynth = null
       this.synthBusy = false
       this.pumpSynth()
+      this.refreshPlaybackSignal()
     }
     utterance.onend = done
     utterance.onerror = done
     this.patch({ phase: 'speaking', notice: '' })
+    this.refreshPlaybackSignal()
     try {
       synth.speak(utterance)
     } catch {
@@ -797,9 +1041,14 @@ export class LiveRuntime {
 
   private tick(): void {
     if (!this.state.active) return
+    this.refreshPlaybackSignal()
     const level = Math.max(this.mic?.level ?? 0, this.player.level())
     if (Math.abs(level - this.state.level) >= 0.015) this.patch({ level })
-    const playbackIdle = !this.audioOpen && !this.synthBusy && this.player.isIdle()
+    const playbackIdle = this.ttsIdle
+      && !this.audioOpen
+      && !this.synthBusy
+      && this.synthQueue.length === 0
+      && this.player.isIdle()
     if (this.state.phase === 'speaking' && playbackIdle) {
       this.patch({ phase: this.turnEnded ? 'listening' : 'thinking', level })
     } else if (this.state.phase === 'thinking' && this.turnEnded && playbackIdle) {
@@ -820,6 +1069,18 @@ export class LiveRuntime {
   private clearWatchdog(): void {
     if (this.watchdog !== null) clearTimeout(this.watchdog)
     this.watchdog = null
+  }
+
+  private applyRemoteTtsMode(mode: TtsMode): void {
+    this.commitTtsMode(mode)
+    this.stopSynth()
+    this.player.stopAll()
+    this.audioOpen = false
+    this.ttsIdle = true
+    this.synthVoice = null
+    if (this.state.phase === 'speaking') this.patch({ phase: this.turnEnded ? 'listening' : 'thinking', level: 0 })
+    this.refreshPlaybackSignal()
+    if (mode === 'system') this.refreshSystemVoices()
   }
 }
 

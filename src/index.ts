@@ -7,7 +7,7 @@
  * audio and lifecycle events to the browser over authenticated same-origin SSE.
  */
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { LiveHub, type TextToSpeechLike } from './host/live-hub.ts'
+import { LiveHub, type TextToSpeechLike, type TtsMode } from './host/live-hub.ts'
 import { SpeechStream } from './host/speech-stream.ts'
 import { resolveQwen3Asr, type Qwen3AsrBinding, type Qwen3AsrConfig } from './host/qwen3-asr.ts'
 
@@ -73,6 +73,11 @@ function sessionIdOf(body: Record<string, unknown>): string {
     throw new Error('sessionId must be a non-empty string')
   }
   return value
+}
+
+function ttsModeOf(value: unknown): TtsMode {
+  if (value === 'official' || value === 'system') return value
+  throw new Error('ttsMode must be "official" or "system"')
 }
 
 async function* observeStream(
@@ -204,6 +209,7 @@ export function apply(ctx: {
         name: 'dsh-live',
         activeSessionId: hub.activeSessionId(),
         tts: hub.ttsInfo(),
+        ttsMode: hub.currentTtsMode(),
         stats: hub.stats,
         qwen3Asr: qwen3Status(),
       })
@@ -241,9 +247,10 @@ export function apply(ctx: {
       return readJson(req).then((body) => {
         if (action === 'start') {
           const sessionId = sessionIdOf(body)
-          hub.start(sessionId)
+          const ttsMode = body.ttsMode === undefined ? 'official' : ttsModeOf(body.ttsMode)
+          hub.start(sessionId, ttsMode)
           qwen3Binding?.client.warm()
-          respondJson(res, 200, { ok: true, tts: hub.ttsInfo(), asr: qwen3Status() })
+          respondJson(res, 200, { ok: true, tts: hub.ttsInfo(), ttsMode: hub.currentTtsMode(), asr: qwen3Status() })
           return
         }
         if (action === 'stop') {
@@ -254,6 +261,12 @@ export function apply(ctx: {
         if (action === 'interrupt') {
           hub.interrupt(sessionIdOf(body))
           respondJson(res, 200, { ok: true })
+          return
+        }
+        if (action === 'tts-mode') {
+          const sessionId = sessionIdOf(body)
+          const ttsMode = hub.setTtsMode(sessionId, ttsModeOf(body.ttsMode))
+          respondJson(res, 200, { ok: true, ttsMode, tts: hub.ttsInfo() })
           return
         }
         if (action === 'voice') {

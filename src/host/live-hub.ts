@@ -40,6 +40,8 @@ export interface TtsInfo {
   readonly sampleRate?: number
 }
 
+export type TtsMode = 'official' | 'system'
+
 export function readTtsInfo(tts: TextToSpeechLike | null): TtsInfo {
   if (tts === null) return { available: false, reason: 'text-to-speech-unmounted' }
   let snapshot: TtsSnapshot
@@ -108,6 +110,7 @@ export class LiveHub {
   private pumping = false
   private currentAbort: AbortController | null = null
   private tts: TextToSpeechLike | null = null
+  private ttsMode: TtsMode = 'official'
   private orphanTimer: ReturnType<typeof setTimeout> | null = null
   readonly stats = {
     streamsSeen: 0,
@@ -116,8 +119,12 @@ export class LiveHub {
     lastStreamPurpose: '',
     sentences: 0,
     audioFrames: 0,
+    rawChunks: 0,
+    oddRawChunks: 0,
+    partialFrames: 0,
     ttsErrors: 0,
     interrupts: 0,
+    ttsMode: 'official' as TtsMode,
   }
 
   setTts(tts: TextToSpeechLike | null): void {
@@ -129,6 +136,10 @@ export class LiveHub {
     return readTtsInfo(this.tts)
   }
 
+  currentTtsMode(): TtsMode {
+    return this.ttsMode
+  }
+
   activeSessionId(): string | null {
     return this.active?.sessionId ?? null
   }
@@ -137,11 +148,13 @@ export class LiveHub {
     return this.active?.sessionId === sessionId
   }
 
-  start(sessionId: string): void {
+  start(sessionId: string, ttsMode: TtsMode = 'official'): void {
     if (this.active?.sessionId === sessionId) return
     if (this.active !== null) this.stop(this.active.sessionId)
     this.clearOrphanTimer()
     this.epoch++
+    this.ttsMode = ttsMode
+    this.stats.ttsMode = ttsMode
     this.active = { sessionId }
     this.orphanTimer = setTimeout(() => {
       this.orphanTimer = null
@@ -182,6 +195,26 @@ export class LiveHub {
     this.publishSession(sessionId, 'interrupted', { sessionId })
   }
 
+  /**
+   * Switch the spoken-output path without invalidating the current model
+   * stream's epoch, so later sentences in the same reply keep working.
+   */
+  setTtsMode(sessionId: string, mode: TtsMode): TtsMode {
+    if (this.active?.sessionId !== sessionId) throw new Error('Live mode is not active for this session')
+    if (this.ttsMode === mode) return this.ttsMode
+    this.ttsMode = mode
+    this.stats.ttsMode = mode
+    this.queue = []
+    try {
+      this.currentAbort?.abort()
+    } catch {
+      // cancellation is best effort
+    }
+    this.currentAbort = null
+    this.broadcastAll('tts-mode', { sessionId, ttsMode: mode, tts: this.ttsInfo() })
+    return this.ttsMode
+  }
+
   /** Switch the saved TTS voice for the active Live session and notify every subscriber. */
   async setVoice(sessionId: string, voice: string): Promise<TtsInfo> {
     if (this.active?.sessionId !== sessionId) throw new Error('Live mode is not active for this session')
@@ -212,13 +245,15 @@ export class LiveHub {
     const utteranceId = `u${++this.utteranceCounter}`
     this.stats.sentences++
     const info = readTtsInfo(this.tts)
+    const useOfficial = this.ttsMode === 'official' && info.available
     this.publishSession(sessionId, 'sentence', {
       sessionId,
       utteranceId,
       text: trimmed,
-      tts: info.available,
+      tts: useOfficial,
+      ttsMode: this.ttsMode,
     })
-    if (!info.available) return
+    if (!useOfficial) return
     this.queue.push({
       sessionId,
       epoch,
@@ -247,6 +282,7 @@ export class LiveHub {
       active: this.active?.sessionId === sessionId,
       activeSessionId: this.active?.sessionId ?? null,
       tts: this.ttsInfo(),
+      ttsMode: this.ttsMode,
     })
     return () => {
       this.clients.delete(client)
@@ -336,21 +372,32 @@ export class LiveHub {
         try {
           const spec = tts.resolve({ text: item.text })
           let seq = 0
+          // TTS providers yield arbitrary byte chunks (often not sample-aligned).
+          // Accumulate before framing: every non-final SSE frame is exactly
+          // FRAME_BYTES (4800 = 100 ms @ 24 kHz, 16-bit mono) and starts on a
+          // whole PCM16 sample, so the browser can play one continuous stream.
+          let pending: Buffer = Buffer.alloc(0)
           for await (const chunk of tts.synthesize(spec, controller.signal)) {
             if (controller.signal.aborted || item.epoch !== this.epoch) break
-            const bytes = toBytes(chunk)
-            for (let offset = 0; offset < bytes.byteLength; offset += FRAME_BYTES) {
-              const slice = bytes.subarray(offset, Math.min(bytes.byteLength, offset + FRAME_BYTES))
-              this.publishSession(item.sessionId, 'audio', {
-                sessionId: item.sessionId,
-                utteranceId: item.utteranceId,
-                seq: seq++,
-                pcm: Buffer.from(slice).toString('base64'),
-              })
-              this.stats.audioFrames++
+            const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(toBytes(chunk))
+            if (bytes.byteLength === 0) continue
+            this.stats.rawChunks++
+            if (bytes.byteLength % 2 !== 0) this.stats.oddRawChunks++
+            pending = pending.byteLength === 0 ? bytes : Buffer.concat([pending, bytes])
+            while (pending.byteLength >= FRAME_BYTES) {
+              const frame = pending.subarray(0, FRAME_BYTES)
+              pending = pending.subarray(FRAME_BYTES)
+              this.publishAudioFrame(item, seq++, frame)
             }
           }
           if (!controller.signal.aborted && item.epoch === this.epoch) {
+            // A valid PCM16 utterance always has an even byte count. Drop a
+            // stray half sample if a provider ended on an odd byte.
+            const usable = pending.byteLength - (pending.byteLength % 2)
+            if (usable >= 2) {
+              this.stats.partialFrames++
+              this.publishAudioFrame(item, seq++, pending.subarray(0, usable))
+            }
             this.publishSession(item.sessionId, 'audio-end', {
               sessionId: item.sessionId,
               utteranceId: item.utteranceId,
@@ -379,6 +426,16 @@ export class LiveHub {
         this.publishSession(this.active.sessionId, 'tts-idle', { sessionId: this.active.sessionId })
       }
     }
+  }
+
+  private publishAudioFrame(item: SpeechItem, seq: number, frame: Buffer): void {
+    this.publishSession(item.sessionId, 'audio', {
+      sessionId: item.sessionId,
+      utteranceId: item.utteranceId,
+      seq,
+      pcm: frame.toString('base64'),
+    })
+    this.stats.audioFrames++
   }
 }
 

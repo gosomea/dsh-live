@@ -1,7 +1,7 @@
 {
   "name": "dsh-live",
-  "version": "0.2.0",
-  "description": "Codex-live-style continuous voice mode for DeepSeek Harness: Qwen3-ASR local GPU transcription, the current Session as the brain, streamed spoken replies and barge-in.",
+  "version": "0.3.0",
+  "description": "Full-duplex Codex-live-style voice mode for DeepSeek Harness: local Qwen3-ASR, EchoGuard barge-in, configurable official or free system TTS, and a studio UI with an animated companion.",
   "license": "MIT",
   "author": {
     "name": "gosomea",
@@ -22,10 +22,12 @@
     "dsh-plugin",
     "voice",
     "realtime",
+    "full-duplex",
     "speech",
     "tts",
     "asr",
-    "qwen3-asr"
+    "qwen3-asr",
+    "echo-cancellation"
   ],
   "type": "module",
   "main": "lib/index.js",
@@ -43,7 +45,8 @@
     "python",
     "scripts",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "NOTICE.md"
   ],
   "dsh": {
     "bundle": {
